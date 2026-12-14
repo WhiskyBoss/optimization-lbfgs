@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>L-BFGS 最佳化 L-BFGS Optimization — 雙迴圈遞迴與 Wolfe 線搜尋</title>
+<style>
+:root{--bg:#10131d;--card:#1a1f2e;--ink:#e9ecf5;--mut:#a3adc2;--acc:#7ee08a;--acc2:#ffb454;--bad:#ff7a7a;--line:#2c3449}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:var(--bg);color:var(--ink);line-height:1.55}
+header{padding:22px 16px 6px;max-width:1020px;margin:auto}h1{font-size:1.5rem;margin:.1em 0}h2{font-size:1.08rem;margin:.2em 0 .5em;color:var(--acc)}
+.sub{color:var(--mut)}main{max-width:1020px;margin:auto;padding:12px 16px 40px;display:grid;gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
+.grid{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+label{font-size:.86rem;color:var(--mut);display:grid;gap:4px}select,input{width:100%;padding:9px;border-radius:9px;border:1px solid var(--line);background:#0c0f18;color:var(--ink);font-size:1rem}
+button{background:var(--acc);color:#0d1a0e;border:0;border-radius:10px;padding:11px 18px;font-weight:700;font-size:1rem;cursor:pointer}
+canvas{width:100%;height:auto;display:block;background:#0c0f18;border-radius:10px;border:1px solid var(--line)}
+.canvases{display:grid;gap:12px}@media(min-width:820px){.canvases{grid-template-columns:1fr 1fr}h1{font-size:2rem}}
+table{width:100%;border-collapse:collapse;font-size:.92rem}th,td{padding:7px 6px;border-bottom:1px solid var(--line);text-align:right}th:first-child,td:first-child{text-align:left}
+code,.mono{font-family:ui-monospace,Menlo,monospace}.note{color:var(--mut);font-size:.88rem}.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.legend span{margin-right:14px}.sw{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:-1px;margin-right:5px}
+footer{max-width:1020px;margin:auto;padding:0 16px 34px;color:var(--mut);font-size:.85rem}
+</style>
+</head>
+<body>
+<header>
+<h1>📉 L-BFGS 最佳化實驗室</h1>
+<p class="sub">有限記憶 BFGS：雙迴圈遞迴（two-loop recursion）只存最近 m 組 (s, y) 就能套用近似逆 Hessian；搭配強 Wolfe 線搜尋，與最速下降法（gradient descent）在 Rosenbrock 香蕉谷與病態二次型上正面對決。</p>
+</header>
+<main>
+<section class="card">
+<h2>控制</h2>
+<div class="grid">
+<label>目標函數
+<select id="func">
+<option value="rosenbrock">Rosenbrock 香蕉函數</option>
+<option value="quadratic">病態二次型（旋轉）</option>
+<option value="beale">Beale 函數</option>
+<option value="himmelblau">Himmelblau（四個極小）</option>
+</select></label>
+<label>記憶 m（L-BFGS） <input id="m" type="number" min="1" max="50" step="1" value="10"></label>
+<label>條件數 κ（二次型） <input id="kappa" type="number" min="1" max="100000" step="10" value="1000"></label>
+<label>起點 x₀ <input id="x0" type="number" step="0.1" value="-1.2"></label>
+<label>起點 y₀ <input id="y0" type="number" step="0.1" value="1"></label>
+<label>最大迭代 <input id="maxiter" type="number" min="10" max="20000" step="10" value="2000"></label>
+</div>
+<p class="row" style="margin-top:14px"><button id="run">▶ 同時跑 GD / L-BFGS / BFGS</button>
+<span class="note" id="status"></span></p>
+<p class="note">三種方法共用同一套強 Wolfe 線搜尋（c₁=10⁻⁴、c₂=0.9；GD 用 c₂=0.1 近似精確線搜尋），差異只在搜尋方向：GD 用 −g、BFGS 維護完整逆 Hessian 近似、L-BFGS 只存 m 組曲率對。</p>
+</section>
+
+<section class="card">
+<h2>等高線與路徑 / 收斂曲線</h2>
+<p class="legend"><span><i class="sw" style="background:#ff7a7a"></i>GD 最速下降</span><span><i class="sw" style="background:#7ee08a"></i>L-BFGS</span><span><i class="sw" style="background:#ffb454"></i>BFGS</span></p>
+<div class="canvases">
+<canvas id="contour" width="640" height="520"></canvas>
+<canvas id="curve" width="640" height="520"></canvas>
+</div>
+<div id="table" style="margin-top:12px"></div>
+</section>
+
+<section class="card">
+<h2>原理速記</h2>
+<p>擬牛頓法方向 <span class="mono">p = −H<sub>k</sub>g<sub>k</sub></span>，H<sub>k</sub> 近似逆 Hessian，滿足割線條件 <span class="mono">H<sub>k+1</sub>y<sub>k</sub> = s<sub>k</sub></span>（s = x 步、y = 梯度差）。完整 BFGS 每步 O(n²) 記憶與運算；<strong>L-BFGS</strong> 只保留最近 m 組 (s, y)，以<strong>雙迴圈遞迴</strong>在 O(mn) 內算出 H<sub>k</sub>g，不必真的形成矩陣，初始縮放 <span class="mono">H<sub>k</sub><sup>0</sup> = (sᵀy / yᵀy) I</span>。</p>
+<p><strong>強 Wolfe 條件</strong>：充分下降 <span class="mono">f(x+αp) ≤ f(x) + c₁α gᵀp</span> 加曲率條件 <span class="mono">|g(x+αp)ᵀp| ≤ c₂|gᵀp|</span>。曲率條件保證 sᵀy &gt; 0，讓 BFGS 更新保持正定——這是 Wolfe 而非單純 Armijo 回溯的關鍵（本頁實作 Nocedal &amp; Wright 演算法 3.5/3.6 的 bracketing + zoom）。</p>
+<p>為什麼 GD 在病態問題上鋸齒爬行：梯度垂直等高線，κ 越大谷越狹長，步長被最大曲率方向綁死、沿谷底方向幾乎不動，收斂因子約 ((κ−1)/(κ+1))²。擬牛頓法學到曲率縮放後，方向直接指向谷底，Rosenbrock 也只需數十次迭代。</p>
+<p class="note">誠實標示：核心演算法是一般 n 維向量實作，但視覺化與預設函數為二維；梯度為解析式（非有限差分）。非凸函數（Beale、Himmelblau）只保證收斂到駐點，不保證全域極小；線搜尋失敗時會如實回報而非假裝收斂。</p>
+</section>
+</main>
+<footer>免責聲明：本網站為非營利教育用途，內容僅供學習與示範，不構成任何投資、工程或商業決策建議。</footer>
+
+<script>
+"use strict";
+function dot(a,b){var s=0;for(var i=0;i<a.length;i++)s+=a[i]*b[i];return s;}
+function norm(a){return Math.sqrt(dot(a,a));}
+function axpy(a,x,y){return x.map(function(v,i){return v+a*y[i];});} // x + a*y
+
+/* Objective functions: fg(x,opts) -> {f,g} analytic gradients */
+var FUNCS={
+  rosenbrock:{label:"Rosenbrock",xStar:[1,1],fStar:0,box:[-2,2,-1.5,3],
+    fg:function(x){var a=1-x[0],b=x[1]-x[0]*x[0];
+      return {f:a*a+100*b*b,g:[-2*a-400*x[0]*b,200*b]};}},
+  quadratic:{label:"病態二次型",xStar:[1,-1],fStar:0,box:[-2.5,2.5,-2.5,2.5],
+    fg:function(x,opts){var k=(opts&&opts.kappa)||1000;
+      // rotated axes by theta=30deg, eigenvalues 1 and kappa, min at (1,-1)
+      var th=Math.PI/6,c=Math.cos(th),s=Math.sin(th);
+      var dx=x[0]-1,dy=x[1]+1;
+      var u=c*dx+s*dy,v=-s*dx+c*dy;
+      var f=0.5*(u*u+k*v*v);
+      var gu=u,gv=k*v;
+      return {f:f,g:[c*gu-s*gv,s*gu+c*gv]};}},
+  beale:{label:"Beale",xStar:[3,0.5],fStar:0,box:[-4.5,4.5,-4.5,4.5],
+    fg:function(x){var t1=1.5-x[0]+x[0]*x[1],t2=2.25-x[0]+x[0]*x[1]*x[1],t3=2.625-x[0]+x[0]*x[1]*x[1]*x[1];
+      return {f:t1*t1+t2*t2+t3*t3,
+        g:[2*t1*(x[1]-1)+2*t2*(x[1]*x[1]-1)+2*t3*(x[1]*x[1]*x[1]-1),
+           2*t1*x[0]+4*t2*x[0]*x[1]+6*t3*x[0]*x[1]*x[1]]};}},
+  himmelblau:{label:"Himmelblau",xStar:[3,2],fStar:0,box:[-5,5,-5,5],
+    fg:function(x){var a=x[0]*x[0]+x[1]-11,b=x[0]+x[1]*x[1]-7;
+      return {f:a*a+b*b,g:[4*x[0]*a+2*b,2*a+4*x[1]*b]};}}
+};
+
+/* Strong Wolfe line search (Nocedal & Wright Alg 3.5 + zoom 3.6, bisection in zoom) */
+function wolfeLineSearch(fg,x,p,fx,gx,opts){
+  opts=opts||{};
+  var c1=opts.c1||1e-4,c2=opts.c2||0.9,alphaMax=opts.alphaMax||50;
+  var dphi0=dot(gx,p),evals=0;
+  if(!(dphi0<0))return {alpha:0,ok:false,evals:0,reason:"非下降方向"};
+  function phi(a){var r=fg(axpy(a,x,p));evals++;return {f:r.f,dphi:dot(r.g,p),g:r.g};}
+  function zoom(alo,ahi,philo){
+    for(var it=0;it<60;it++){
+      var a=0.5*(alo+ahi);
+      if(Math.abs(ahi-alo)<1e-14)return {alpha:a,ok:false,evals:evals,reason:"zoom 區間過小"};
+      var ph=phi(a);
+      if(ph.f>fx+c1*a*dphi0||ph.f>=philo.f){ahi=a;}
+      else{
+        if(Math.abs(ph.dphi)<=-c2*dphi0)return {alpha:a,ok:true,evals:evals,f:ph.f,g:ph.g};
+        if(ph.dphi*(ahi-alo)>=0)ahi=alo;
+        alo=a;philo=ph;
+      }
+    }
+    return {alpha:alo,ok:false,evals:evals,reason:"zoom 未收斂"};
+  }
+  var aPrev=0,phiPrev={f:fx,dphi:dphi0},a=opts.alpha0||1;
+  for(var i=0;i<50;i++){
+    var ph=phi(a);
+    if(ph.f>fx+c1*a*dphi0||(i>0&&ph.f>=phiPrev.f))return zoom(aPrev,a,phiPrev);
+    if(Math.abs(ph.dphi)<=-c2*dphi0)return {alpha:a,ok:true,evals:evals,f:ph.f,g:ph.g};
+    if(ph.dphi>=0)return zoom(a,aPrev,ph);
+    aPrev=a;phiPrev=ph;
+    a=Math.min(a*2.2,alphaMax);
+    if(a>=alphaMax){var ph2=phi(a);
+      if(ph2.f<=fx+c1*a*dphi0)return {alpha:a,ok:true,evals:evals,f:ph2.f,g:ph2.g};
+      return zoom(aPrev,a,phiPrev);}
+  }
+  return {alpha:aPrev,ok:false,evals:evals,reason:"線搜尋迭代上限"};
+}
+
+/* L-BFGS two-loop recursion: returns H_k * g using pairs S,Y (oldest..newest) */
+function lbfgsApply(S,Y,g){
+  var m=S.length,q=g.slice(),alpha=new Array(m),rho=new Array(m),i;
+  for(i=m-1;i>=0;i--){rho[i]=1/dot(Y[i],S[i]);alpha[i]=rho[i]*dot(S[i],q);q=axpy(-alpha[i],q,Y[i]);}
+  var gamma=m?dot(S[m-1],Y[m-1])/dot(Y[m-1],Y[m-1]):1;
+  var r=q.map(function(v){return gamma*v;});
+  for(i=0;i<m;i++){var beta=rho[i]*dot(Y[i],r);r=axpy(alpha[i]-beta,r,S[i]);}
+  return r;
+}
+function lbfgsDirection(S,Y,g){return lbfgsApply(S,Y,g).map(function(v){return -v;});}
+
+function optimize(opts){
+  opts=opts||{};
+  var name=opts.func||"rosenbrock",fn=FUNCS[name];
+  var method=opts.method||"lbfgs",m=opts.m||10;
+  var maxIter=opts.maxIter||2000,tol=opts.tol||1e-10;
+  var fopts={kappa:opts.kappa||1000};
+  var fg=function(x){return fn.fg(x,fopts);};
+  var x=(opts.x0||[-1.2,1]).slice();
+  var cur=fg(x),f=cur.f,g=cur.g,fevals=1;
+  var S=[],Y=[],H=null; // H = inverse Hessian approx for full BFGS
+  var hist=[{x:x.slice(),f:f,gnorm:norm(g),alpha:0}];
+  var converged=false,reason="達到最大迭代",alphaPrev=1;
+  for(var it=0;it<maxIter;it++){
+    if(norm(g)<tol){converged=true;reason="‖g‖ < tol";break;}
+    var p;
+    if(method==="gd")p=g.map(function(v){return -v;});
+    else if(method==="lbfgs")p=lbfgsDirection(S,Y,g);
+    else{ // bfgs
+      if(!H){H=[[1,0],[0,1]];}
+      p=[-(H[0][0]*g[0]+H[0][1]*g[1]),-(H[1][0]*g[0]+H[1][1]*g[1])];
+    }
+    if(!(dot(p,g)<0)){p=g.map(function(v){return -v;});S=[];Y=[];H=null;}
+    var c2=method==="gd"?0.1:0.9;
+    // GD needs tiny first step guess scaling; others start at 1 (quasi-Newton natural)
+    var a0=method==="gd"?Math.min(1,alphaPrev*2):1;
+    var ls=wolfeLineSearch(fg,x,p,f,g,{c2:c2,alpha0:a0});
+    fevals+=ls.evals;
+    if(!ls.ok||!(ls.alpha>0)){reason="線搜尋失敗："+(ls.reason||"");break;}
+    var xNew=axpy(ls.alpha,x,p);
+    var nxt=(ls.g!=null)?{f:ls.f,g:ls.g}:fg(xNew);
+    if(ls.g==null)fevals++;
+    var s=axpy(-1,xNew,x),y=axpy(-1,nxt.g,g),sy=dot(s,y);
+    if(sy>1e-14){
+      if(method==="lbfgs"){S.push(s);Y.push(y);if(S.length>m){S.shift();Y.shift();}}
+      else if(method==="bfgs"){
+        if(it===0||!H){var gam=sy/dot(y,y);H=[[gam,0],[0,gam]];}
+        var rho=1/sy,Hy=[H[0][0]*y[0]+H[0][1]*y[1],H[1][0]*y[0]+H[1][1]*y[1]],yHy=dot(y,Hy);
+        var coef=(sy+yHy)*rho*rho;
+        H=[[H[0][0]+coef*s[0]*s[0]-rho*(Hy[0]*s[0]+s[0]*Hy[0]),
+            H[0][1]+coef*s[0]*s[1]-rho*(Hy[0]*s[1]+s[0]*Hy[1])],
+           [H[1][0]+coef*s[1]*s[0]-rho*(Hy[1]*s[0]+s[1]*Hy[0]),
+            H[1][1]+coef*s[1]*s[1]-rho*(Hy[1]*s[1]+s[1]*Hy[1])]];
+      }
+    }
+    x=xNew;f=nxt.f;g=nxt.g;alphaPrev=ls.alpha;
+    hist.push({x:x.slice(),f:f,gnorm:norm(g),alpha:ls.alpha});
+    if(norm(g)<tol){converged=true;reason="‖g‖ < tol";break;}
+  }
+  return {func:name,method:method,x:x,f:f,g:g,gnorm:norm(g),
+    iterations:hist.length-1,fevals:fevals,converged:converged,reason:reason,history:hist};
+}
+
+/* ---- UI ---- */
+var state={results:null};
+function $(id){return document.getElementById(id);}
+function fmt(v){if(!isFinite(v))return "—";if(v!==0&&Math.abs(v)<1e-4)return v.toExponential(2);return v.toPrecision(5);}
+var COLORS={gd:"#ff7a7a",lbfgs:"#7ee08a",bfgs:"#ffb454"};
+function ctxOf(id){var cv=$(id);try{return cv&&cv.getContext?cv.getContext("2d"):null;}catch(e){return null;}}
+function drawContour(){
+  var ctx=ctxOf("contour");if(!ctx||!state.results)return;
+  var cv=$("contour"),W=cv.width,H=cv.height,fn=FUNCS[state.funcName],box=fn.box;
+  var fopts={kappa:state.kappa};
+  // log-scale shading grid
+  var NX=90,NY=72,cw=W/NX,ch=H/NY;
+  for(var j=0;j<NY;j++)for(var i=0;i<NX;i++){
+    var x=box[0]+(box[1]-box[0])*(i+0.5)/NX,y=box[3]-(box[3]-box[2])*(j+0.5)/NY;
+    var fv=fn.fg([x,y],fopts).f,lv=Math.log10(1+fv);
+    var t=Math.min(1,lv/3.2);
+    ctx.fillStyle="rgb("+Math.round(18+40*t)+","+Math.round(24+30*(1-t))+","+Math.round(48+70*(1-t))+")";
+    ctx.fillRect(i*cw,j*ch,cw+1,ch+1);
+  }
+  function X(v){return (v-box[0])/(box[1]-box[0])*W;}
+  function Y(v){return H-(v-box[2])/(box[3]-box[2])*H;}
+  ctx.fillStyle="#fff";ctx.beginPath();ctx.arc(X(fn.xStar[0]),Y(fn.xStar[1]),5,0,7);ctx.fill();
+  ctx.font="14px system-ui";ctx.fillText("★ 已知極小",X(fn.xStar[0])+9,Y(fn.xStar[1])+4);
+  ["gd","lbfgs","bfgs"].forEach(function(mth){
+    var r=state.results[mth];ctx.strokeStyle=COLORS[mth];ctx.lineWidth=2;ctx.beginPath();
+    var drawn=0;
+    r.history.forEach(function(h,idx){
+      if(idx>400&&idx%Math.ceil(r.history.length/400)!==0&&idx!==r.history.length-1)return;
+      var px=X(Math.max(box[0],Math.min(box[1],h.x[0]))),py=Y(Math.max(box[2],Math.min(box[3],h.x[1])));
+      drawn++?ctx.lineTo(px,py):ctx.moveTo(px,py);
+    });
+    ctx.stroke();
+    ctx.fillStyle=COLORS[mth];ctx.beginPath();ctx.arc(X(r.x[0]),Y(r.x[1]),4,0,7);ctx.fill();
+  });
+}
+function drawCurve(){
+  var ctx=ctxOf("curve");if(!ctx||!state.results)return;
+  var cv=$("curve"),W=cv.width,H=cv.height,padL=56,padB=36,padT=16,padR=14;
+  var maxIt=Math.max.apply(null,["gd","lbfgs","bfgs"].map(function(k){return state.results[k].iterations;}));
+  var logs=[];
+  ["gd","lbfgs","bfgs"].forEach(function(k){state.results[k].history.forEach(function(h){logs.push(Math.log10(Math.max(h.f,1e-16)));});});
+  var lo=Math.min.apply(null,logs),hi=Math.max.apply(null,logs);if(hi-lo<1)hi=lo+1;
+  function X(it){return padL+(maxIt?it/maxIt:0)*(W-padL-padR);}
+  function Y(lv){return padT+(hi-lv)/(hi-lo)*(H-padT-padB);}
+  ctx.clearRect(0,0,W,H);ctx.strokeStyle="#2c3449";ctx.fillStyle="#a3adc2";ctx.font="13px system-ui";
+  for(var gi=0;gi<=4;gi++){var lv=lo+(hi-lo)*gi/4;ctx.beginPath();ctx.moveTo(padL,Y(lv));ctx.lineTo(W-padR,Y(lv));ctx.stroke();
+    ctx.fillText("1e"+lv.toFixed(0),6,Y(lv)+4);}
+  ctx.fillText("迭代次數 →（最長 "+maxIt+"）",padL,H-10);
+  ctx.fillText("log₁₀ f(x)",padL,padT-2+14);
+  ["gd","lbfgs","bfgs"].forEach(function(k){
+    var r=state.results[k];ctx.strokeStyle=COLORS[k];ctx.lineWidth=2.2;ctx.beginPath();
+    r.history.forEach(function(h,idx){var px=X(idx),py=Y(Math.log10(Math.max(h.f,1e-16)));
+      idx?ctx.lineTo(px,py):ctx.moveTo(px,py);});
+    ctx.stroke();
+  });
+}
+function run(){
+  var func=$("func").value;
+  var x0=[parseFloat($("x0").value),parseFloat($("y0").value)];
+  var common={func:func,x0:x0,m:parseInt($("m").value,10)||10,
+    kappa:parseFloat($("kappa").value)||1000,maxIter:parseInt($("maxiter").value,10)||2000};
+  state.funcName=func;state.kappa=common.kappa;
+  state.results={gd:optimize(Object.assign({method:"gd"},common)),
+                 lbfgs:optimize(Object.assign({method:"lbfgs"},common)),
+                 bfgs:optimize(Object.assign({method:"bfgs"},common))};
+  var names={gd:"GD 最速下降",lbfgs:"L-BFGS (m="+common.m+")",bfgs:"BFGS（完整）"};
+  var rows=["gd","lbfgs","bfgs"].map(function(k){var r=state.results[k];
+    return "<tr><td><i class='sw' style='background:"+COLORS[k]+"'></i>"+names[k]+"</td><td>"+r.iterations+
+      "</td><td>"+r.fevals+"</td><td>"+fmt(r.f)+"</td><td>"+fmt(r.gnorm)+"</td><td>("+fmt(r.x[0])+", "+fmt(r.x[1])+
+      ")</td><td>"+(r.converged?"✓ 收斂":"✗ "+r.reason)+"</td></tr>";}).join("");
+  $("table").innerHTML="<table><tr><th>方法</th><th>迭代</th><th>函數評估</th><th>f(x*)</th><th>‖g‖</th><th>x*</th><th>狀態</th></tr>"+rows+"</table>"+
+    "<p class='note'>已知極小 f* = "+FUNCS[func].fStar+" 於 ("+FUNCS[func].xStar.join(", ")+")"+(func==="himmelblau"?"（四個等值極小之一）":"")+"。</p>";
+  $("status").textContent="完成";
+  drawContour();drawCurve();
+}
+$("run").addEventListener("click",run);
+$("func").addEventListener("change",function(){
+  var presets={rosenbrock:[-1.2,1],quadratic:[-2,2],beale:[0,0],himmelblau:[0,0]};
+  var p=presets[$("func").value];$("x0").value=p[0];$("y0").value=p[1];run();
+});
+run();
+
+window.__app={optimize:optimize,wolfeLineSearch:wolfeLineSearch,lbfgsDirection:lbfgsDirection,
+  lbfgsApply:lbfgsApply,FUNCS:FUNCS,state:state,run:run,dot:dot,norm:norm};
+</script>
+</body>
+</html>
